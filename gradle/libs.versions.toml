@@ -1,8 +1,8 @@
 [versions]
 # Baselines, should be updated on every release
 baseline-pool-api = "1.2.9"
-reactorCore = "3.8.10-SNAPSHOT"
-reactorAddons = "3.6.3-SNAPSHOT"
+reactorCore = "3.8.10-INTERNAL-SNAPSHOT"
+reactorAddons = "3.6.3-INTERNAL-SNAPSHOT"
 
 # Other shared versions
 junit = "5.14.5"

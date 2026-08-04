@@ -56,7 +56,7 @@ static def qualifyVersion(String v) {
 
 	if (qualifier == null || qualifier.isEmpty()) return "RELEASE"
 	if (qualifier.matches("(?:M|RC)\\d+")) return "MILESTONE"
-	if (qualifier == "SNAPSHOT") return "SNAPSHOT"
+	if (qualifier == "SNAPSHOT" || qualifier == "INTERNAL-SNAPSHOT") return "SNAPSHOT"
 
 	return "BAD"
 }

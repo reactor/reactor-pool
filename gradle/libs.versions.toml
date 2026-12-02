@@ -1,13 +1,13 @@
 [versions]
 # Baselines, should be updated on every release
 baseline-pool-api = "1.2.9"
-reactorCore = "3.8.10-INTERNAL-SNAPSHOT"
-reactorAddons = "3.6.3-INTERNAL-SNAPSHOT"
+reactorCore = "3.8.10"
+reactorAddons = "3.6.2"
 
 # Other shared versions
 junit = "5.14.5"
 slf4j = "1.7.36"
-micrometer = "1.16.9"
+micrometer = "1.16.10"
 reactiveStreams = "1.0.4"
 
 [libraries]

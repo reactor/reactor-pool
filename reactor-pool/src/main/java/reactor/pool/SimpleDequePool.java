@@ -203,8 +203,9 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 						IDLE_RESOURCES.getAndSet(this, null);
 				if (e != null) {
 					Mono<Void> destroyMonos = Mono.empty();
-					while (!e.isEmpty()) {
-						QueuePooledRef<POOLABLE> ref = e.poll();
+					//a concurrent release (maybeRecycleAndDrain) or drain loop may take an element too: poll until empty
+					QueuePooledRef<POOLABLE> ref;
+					while ((ref = e.poll()) != null) {
 						if (ref.markDestroy()) {
 							decrementIdle();
 							destroyMonos = destroyMonos.and(destroyPoolable(ref));
@@ -547,10 +548,10 @@ public class SimpleDequePool<POOLABLE> extends AbstractPool<POOLABLE> {
 					}
 					actual.onComplete();
 					drain();
-					if (isDisposed() && slot.markDestroy()) {
-						if (addedIdle) {
-							decrementIdle();
-						}
+					//the pool was disposed concurrently: destroy the slot only if it is still idle, i.e. we can take it back.
+					//if drain() delivered it, it is destroyed once released. if disposeLater() took it, it destroys it.
+					if (isDisposed() && addedIdle && irq.remove(slot) && slot.markDestroy()) {
+						decrementIdle();
 						destroyPoolable(slot).subscribe(); //TODO manage errors?
 					}
 					return;

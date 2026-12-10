@@ -228,9 +228,9 @@ public class SimpleDequePoolStressTest {
 	}
 
 	@JCStressTest
-	@Outcome(id = "1, 0, 0", expect = ACCEPTABLE, desc = "delivered, timer had no effect")
-	@Outcome(id = "0, 1, 0", expect = ACCEPTABLE, desc = "timed out, resource went back to the pool")
-	@Outcome(expect = FORBIDDEN, desc = "borrower got both onNext and onError, or the resource leaked")
+	@Outcome(id = "1, 0, 0, 1", expect = ACCEPTABLE, desc = "delivered, timer had no effect")
+	@Outcome(id = "0, 1, 0, 1", expect = ACCEPTABLE, desc = "timed out, resource went back to the pool")
+	@Outcome(expect = FORBIDDEN, desc = "borrower got both onNext and onError, or the resource leaked or wasn't recycled")
 	@State
 	public static class PendingAcquireTimeoutVsDelivery {
 
@@ -288,7 +288,7 @@ public class SimpleDequePoolStressTest {
 		}
 
 		@Arbiter
-		public void arbiter(III_Result r) {
+		public void arbiter(IIII_Result r) {
 			PooledRef<String> ref = delivered.get();
 			if (ref != null) {
 				ref.release().block();
@@ -296,6 +296,7 @@ public class SimpleDequePoolStressTest {
 			r.r1 = onNext.get();
 			r.r2 = onError.get();
 			r.r3 = pool.acquiredSize();
+			r.r4 = pool.idleSize();
 		}
 	}
 

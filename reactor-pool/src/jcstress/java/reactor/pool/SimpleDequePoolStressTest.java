@@ -300,4 +300,53 @@ public class SimpleDequePoolStressTest {
 		}
 	}
 
+	@JCStressTest
+	@Outcome(id = "1, 0, 0, 1", expect = ACCEPTABLE, desc = "delivered, destroyed once released to the disposed pool")
+	@Outcome(id = "0, 0, 0, 1", expect = ACCEPTABLE, desc = "disposed first: borrower failed, resource destroyed once")
+	@Outcome(expect = FORBIDDEN, desc = "resource destroyed while borrowed, not destroyed exactly once, or idle count off")
+	@State
+	public static class ReleaseVsDisposeWithPendingBorrower {
+
+		final AtomicInteger destroyed = new AtomicInteger();
+		final AtomicReference<PooledRef<AtomicBoolean>> delivered = new AtomicReference<>();
+
+		final SimpleDequePool<AtomicBoolean> pool = PoolBuilder
+				.from(Mono.fromCallable(AtomicBoolean::new))
+				.sizeBetween(0, 1)
+				.destroyHandler(resource -> Mono.fromRunnable(() -> {
+					resource.set(true);
+					destroyed.incrementAndGet();
+				}))
+				.build(SimpleDequePool::new);
+
+		final PooledRef<AtomicBoolean> held = pool.acquire().block();
+
+		{
+			//the pending borrower the release delivers the recycled slot to, unless the pool is disposed first
+			pool.acquire().subscribe(delivered::set, e -> { });
+		}
+
+		@Actor
+		public void release() {
+			held.release().block();
+		}
+
+		@Actor
+		public void dispose() {
+			pool.disposeLater().block();
+		}
+
+		@Arbiter
+		public void arbiter(IIII_Result r) {
+			PooledRef<AtomicBoolean> ref = delivered.get();
+			r.r1 = ref == null ? 0 : 1;
+			r.r2 = ref != null && ref.poolable().get() ? 1 : 0;
+			r.r3 = pool.idleSize();
+			if (ref != null) {
+				ref.release().block();
+			}
+			r.r4 = destroyed.get();
+		}
+	}
+
 }

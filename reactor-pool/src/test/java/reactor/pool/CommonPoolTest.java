@@ -877,6 +877,39 @@ public class CommonPoolTest {
 		assertThat(slot3.poolable().isDisposed()).as("acquired3 disposed").isTrue();
 	}
 
+	/**
+	 * The pool can be disposed while a released slot is recycled and delivered to a pending borrower
+	 * (here from the borrower's onNext, standing in for a disposeLater() on another thread). The
+	 * borrowed resource must only be destroyed once the borrower releases it.
+	 */
+	@ParameterizedTestWithName
+	@MethodSource("allPools")
+	void disposingWhileRecycledSlotIsDeliveredDoesNotDestroyTheBorrowedResource(PoolStyle configAdjuster) {
+		PoolBuilder<PoolableTest, ?> builder = PoolBuilder
+				.from(Mono.fromCallable(PoolableTest::new))
+				.sizeBetween(0, 1);
+		AbstractPool<PoolableTest> pool = configAdjuster.apply(builder);
+
+		PooledRef<PoolableTest> held = pool.acquire().block();
+		assertThat(held).as("held").isNotNull();
+		AtomicReference<PooledRef<PoolableTest>> delivered = new AtomicReference<>();
+		pool.acquire().subscribe(ref -> {
+			delivered.set(ref);
+			pool.disposeLater().block();
+		});
+
+		held.release().block(); //recycles the slot, which is delivered to the pending borrower
+
+		PooledRef<PoolableTest> ref = delivered.get();
+		assertThat(ref).as("delivered").isNotNull();
+		assertThat(ref.poolable().isDisposed()).as("disposed while borrowed").isFalse();
+		assertThat(pool.idleSize()).as("idleSize").isZero();
+
+		ref.release().block();
+		assertThat(ref.poolable().isDisposed()).as("disposed once released").isTrue();
+		assertThat(pool.metrics().acquiredSize()).as("acquiredSize").isZero();
+	}
+
 	@ParameterizedTestWithName
 	@MethodSource("allPools")
 	void acquiringFromDisposedPoolFailsBorrower(PoolStyle configAdjuster) {

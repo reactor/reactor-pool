@@ -51,11 +51,11 @@ import org.hamcrest.CoreMatchers;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import org.reactivestreams.Subscription;
-import reactor.core.CoreSubscriber;
 import reactor.core.Disposable;
 import reactor.core.Disposables;
 import reactor.core.Exceptions;
@@ -71,6 +71,7 @@ import reactor.scheduler.clock.SchedulerClock;
 import reactor.test.StepVerifier;
 import reactor.test.publisher.TestPublisher;
 import reactor.test.scheduler.VirtualTimeScheduler;
+import reactor.test.subscriber.TestSubscriber;
 import reactor.test.util.RaceTestUtils;
 import reactor.test.util.TestLogger;
 import reactor.util.Loggers;
@@ -1267,17 +1268,44 @@ public class CommonPoolTest {
 	}
 
 	/**
-	 * The pending acquire timer runs on another thread, and stopPendingCountdown can't stop a timer
-	 * task that is already running. This test makes the timer fire from inside onNext, i.e. after
-	 * deliver has decided to deliver: the borrower must not also be failed.
+	 * Where, during the delivery of a resource to a pending borrower, the pending acquire timer fires.
+	 * The timer runs on another thread, and stopPendingCountdown can't stop a timer task that is already running.
 	 */
+	enum TimerFiring {
+		/** while deliver marks the slot acquired, i.e. after it claimed the borrower and before onNext */
+		WHILE_MARKING_SLOT_ACQUIRED,
+		/** from the subscriber's onNext */
+		DURING_ON_NEXT
+	}
+
+	static Stream<Arguments> allPoolsAndTimerFirings() {
+		return allPools().stream()
+				.flatMap(style -> Arrays.stream(TimerFiring.values()).map(firing -> Arguments.of(style, firing)));
+	}
+
 	@ParameterizedTestWithName
-	@MethodSource("allPools")
-	void pendingAcquireTimerFiringDuringDeliveryDoesNotAlsoSignalAnError(PoolStyle configAdjuster) {
+	@MethodSource("allPoolsAndTimerFirings")
+	void pendingAcquireTimerFiringDuringDeliveryIsIgnored(PoolStyle configAdjuster, TimerFiring timerFiring) {
 		AtomicReference<Runnable> timer = new AtomicReference<>();
+		Runnable fireTimer = () -> {
+			Runnable task = timer.getAndSet(null);
+			if (task != null) {
+				task.run();
+			}
+		};
+		TestUtils.InMemoryPoolMetrics metrics = new TestUtils.InMemoryPoolMetrics(Clock.systemUTC()) {
+			@Override
+			public synchronized void recordIdleTime(long millisecondsIdle) {
+				super.recordIdleTime(millisecondsIdle);
+				if (timerFiring == TimerFiring.WHILE_MARKING_SLOT_ACQUIRED) {
+					fireTimer.run();
+				}
+			}
+		};
 		PoolBuilder<AtomicInteger, ?> builder = PoolBuilder
 				.from(Mono.fromCallable(AtomicInteger::new))
 				.sizeBetween(0, 1)
+				.metricsRecorder(metrics)
 				//capture the timer task instead of scheduling it, so the test decides when it fires
 				.pendingAcquireTimer((r, d) -> {
 					timer.set(r);
@@ -1287,106 +1315,24 @@ public class CommonPoolTest {
 
 		PooledRef<AtomicInteger> held = pool.acquire().block();
 		assert held != null;
-		SignalRecorder signals = new SignalRecorder(timer::get);
-		pool.acquire(Duration.ofMillis(100)).subscribe(signals);
+		Mono<PooledRef<AtomicInteger>> acquire = pool.acquire(Duration.ofMillis(100));
+		if (timerFiring == TimerFiring.DURING_ON_NEXT) {
+			acquire = acquire.doOnNext(ref -> fireTimer.run());
+		}
+		TestSubscriber<PooledRef<AtomicInteger>> subscriber = TestSubscriber.create();
+		acquire.subscribe(subscriber);
 		assertThat(timer.get()).as("pending acquire timer armed").isNotNull();
 
-		held.release().block(); //delivers to the pending borrower, which fires the timer from onNext
+		held.release().block(); //delivers to the pending borrower, the timer fires mid-delivery
 
-		assertThat(signals.signals).containsExactly("onNext", "onComplete");
+		assertThat(subscriber.getProtocolErrors()).as("signals after the terminal one").isEmpty();
+		assertThat(subscriber.isTerminatedComplete()).as("completed").isTrue();
+		assertThat(subscriber.getReceivedOnNext()).as("delivered").hasSize(1);
 		assertThat(pool.metrics().acquiredSize()).as("acquired while the ref is held").isOne();
-		signals.release();
+
+		subscriber.getReceivedOnNext().get(0).release().block();
 		assertThat(pool.metrics().acquiredSize()).as("acquired after release").isZero();
-	}
-
-	/**
-	 * Same race, with the timer firing after deliver has looked at the borrower but before it
-	 * signals onNext (here, while the slot is being marked acquired). Previously the borrower got
-	 * onError and then onNext, and the slot delivered to the already terminated subscriber was
-	 * never returned. The borrower must get one outcome only, and no slot may be lost.
-	 */
-	@ParameterizedTestWithName
-	@MethodSource("allPools")
-	void pendingAcquireTimerFiringAsTheSlotIsMarkedAcquiredLosesNoSlot(PoolStyle configAdjuster) {
-		AtomicReference<Runnable> timer = new AtomicReference<>();
-		TestUtils.InMemoryPoolMetrics metrics = new TestUtils.InMemoryPoolMetrics(Clock.systemUTC()) {
-			@Override
-			public synchronized void recordIdleTime(long millisecondsIdle) {
-				super.recordIdleTime(millisecondsIdle);
-				Runnable task = timer.getAndSet(null);
-				if (task != null) {
-					task.run(); //the timer fires just as the slot is marked acquired
-				}
-			}
-		};
-		PoolBuilder<AtomicInteger, ?> builder = PoolBuilder
-				.from(Mono.fromCallable(AtomicInteger::new))
-				.sizeBetween(0, 1)
-				.metricsRecorder(metrics)
-				.pendingAcquireTimer((r, d) -> {
-					timer.set(r);
-					return Disposables.single();
-				});
-		AbstractPool<AtomicInteger> pool = configAdjuster.apply(builder);
-
-		PooledRef<AtomicInteger> held = pool.acquire().block();
-		assert held != null;
-		SignalRecorder signals = new SignalRecorder(() -> null);
-		pool.acquire(Duration.ofMillis(100)).subscribe(signals);
-		assertThat(timer.get()).as("pending acquire timer armed").isNotNull();
-
-		held.release().block();
-
-		assertThat(new ArrayList<>(signals.signals)).as("signals")
-				.isIn(Arrays.asList("onNext", "onComplete"), Collections.singletonList("onError"));
-		if (signals.ref != null) {
-			signals.release();
-		}
-		assertThat(pool.metrics().acquiredSize()).as("acquired").isZero();
-		assertThat(pool.metrics().idleSize()).as("idle").isOne();
-	}
-
-	/** Records every signal, and runs {@code onNextAction} (if any) from onNext. */
-	static final class SignalRecorder implements CoreSubscriber<PooledRef<AtomicInteger>> {
-
-		final List<String> signals = new CopyOnWriteArrayList<>();
-		final java.util.function.Supplier<@Nullable Runnable> onNextAction;
-		volatile @Nullable PooledRef<AtomicInteger> ref;
-
-		SignalRecorder(java.util.function.Supplier<@Nullable Runnable> onNextAction) {
-			this.onNextAction = onNextAction;
-		}
-
-		@Override
-		public void onSubscribe(Subscription s) {
-			s.request(1);
-		}
-
-		@Override
-		public void onNext(PooledRef<AtomicInteger> ref) {
-			signals.add("onNext");
-			this.ref = ref;
-			Runnable action = onNextAction.get();
-			if (action != null) {
-				action.run();
-			}
-		}
-
-		@Override
-		public void onError(Throwable t) {
-			signals.add("onError");
-		}
-
-		@Override
-		public void onComplete() {
-			signals.add("onComplete");
-		}
-
-		void release() {
-			PooledRef<AtomicInteger> r = ref;
-			assert r != null;
-			r.release().block();
-		}
+		assertThat(pool.metrics().idleSize()).as("idle after release").isOne();
 	}
 
 	@ParameterizedTestWithName

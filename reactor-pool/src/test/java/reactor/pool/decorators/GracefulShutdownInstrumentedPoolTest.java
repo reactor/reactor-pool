@@ -16,6 +16,7 @@
 
 package reactor.pool.decorators;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,6 +29,7 @@ import java.util.function.BiFunction;
 
 import org.assertj.core.data.Offset;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.Mockito;
 
 import reactor.core.Disposable;
@@ -42,10 +44,13 @@ import reactor.pool.PoolBuilder;
 import reactor.pool.PoolConfig;
 import reactor.pool.PoolShutdownException;
 import reactor.pool.PooledRef;
+import reactor.pool.TestUtils;
+import reactor.pool.TestUtils.ParameterizedTestWithName;
 import reactor.pool.decorators.GracefulShutdownInstrumentedPool.GracefulRef;
 import reactor.test.StepVerifier;
 import reactor.test.StepVerifierOptions;
 import reactor.test.scheduler.VirtualTimeScheduler;
+import reactor.test.subscriber.TestSubscriber;
 
 import static org.assertj.core.api.Assertions.*;
 import static org.awaitility.Awaitility.await;
@@ -62,14 +67,15 @@ class GracefulShutdownInstrumentedPoolTest {
 	 * double counting made the count negative, after which every release was skipped and every
 	 * resource leaked.
 	 */
-	@Test
-	void cancelAfterDeliveryDoesNotSkipLaterReleases() {
+	@ParameterizedTestWithName
+	@EnumSource(AcquireStyle.class)
+	void cancelAfterDeliveryDoesNotSkipLaterReleases(AcquireStyle acquireStyle) {
 		GracefulShutdownInstrumentedPool<String> pool = PoolBuilder.from(Mono.just("foo"))
 			.sizeBetween(0, 2)
 			.buildPoolAndDecorateWith(InstrumentedPoolDecorators::gracefulShutdown);
 
 		AtomicReference<PooledRef<String>> delivered = new AtomicReference<>();
-		pool.acquire().subscribe(new BaseSubscriber<PooledRef<String>>() {
+		acquireStyle.acquire(pool).subscribe(new BaseSubscriber<PooledRef<String>>() {
 			@Override
 			protected void hookOnNext(PooledRef<String> ref) {
 				delivered.set(ref);
@@ -89,6 +95,70 @@ class GracefulShutdownInstrumentedPoolTest {
 
 		pool.disposeGracefully(Duration.ofSeconds(1)).block(Duration.ofSeconds(5));
 		assertThat(pool.getOriginalPool().isDisposed()).as("graceful shutdown completes").isTrue();
+	}
+
+	/**
+	 * A cancel can race with the delivery of a ref. Here it comes once the pool has committed to
+	 * delivering, before onNext: the cancelled subscriber still gets the ref and is expected to release
+	 * it (see https://github.com/reactor/reactor-pool/issues/124). That release mustn't count the acquire
+	 * down a second time, or the graceful shutdown would dispose the pool while another ref is still held.
+	 */
+	@ParameterizedTestWithName
+	@EnumSource(AcquireStyle.class)
+	void cancelRacingDeliveryCountsTheAcquireDownOnce(AcquireStyle acquireStyle) {
+		AtomicReference<Runnable> onMarkAcquired = new AtomicReference<>();
+		TestUtils.InMemoryPoolMetrics metrics = new TestUtils.InMemoryPoolMetrics(Clock.systemUTC()) {
+			@Override
+			public synchronized void recordIdleTime(long millisecondsIdle) {
+				super.recordIdleTime(millisecondsIdle);
+				Runnable action = onMarkAcquired.getAndSet(null);
+				if (action != null) {
+					action.run();
+				}
+			}
+		};
+		GracefulShutdownInstrumentedPool<String> pool = PoolBuilder.from(Mono.just("foo"))
+			.sizeBetween(0, 2)
+			.metricsRecorder(metrics)
+			.buildPoolAndDecorateWith(InstrumentedPoolDecorators::gracefulShutdown);
+
+		PooledRef<String> held = pool.acquire().block();
+		assertThat(held).as("held").isNotNull();
+
+		TestSubscriber<PooledRef<String>> subscriber = TestSubscriber.create();
+		//cancel once the pool has committed to delivering, i.e. while the slot is marked acquired
+		onMarkAcquired.set(subscriber::cancel);
+		acquireStyle.acquire(pool).subscribe(subscriber);
+
+		assertThat(subscriber.getReceivedOnNextAfterCancellation()).as("delivered after the cancel").hasSize(1);
+		subscriber.getReceivedOnNextAfterCancellation().get(0).release().block();
+		assertThat(pool.metrics().acquiredSize()).as("acquired").isOne();
+
+		Mono<Void> gracefulShutdown = pool.disposeGracefully(Duration.ofSeconds(5));
+		assertThat(pool.isInGracePeriod()).as("in grace period while a ref is held").isTrue();
+		assertThat(pool.getOriginalPool().isDisposed()).as("original pool disposed while a ref is held").isFalse();
+
+		held.release().block();
+		gracefulShutdown.block(Duration.ofSeconds(5));
+		assertThat(pool.getOriginalPool().isDisposed()).as("graceful shutdown completes").isTrue();
+	}
+
+	enum AcquireStyle {
+
+		ACQUIRE {
+			@Override
+			<T> Mono<PooledRef<T>> acquire(GracefulShutdownInstrumentedPool<T> pool) {
+				return pool.acquire();
+			}
+		},
+		ACQUIRE_WITH_TIMEOUT {
+			@Override
+			<T> Mono<PooledRef<T>> acquire(GracefulShutdownInstrumentedPool<T> pool) {
+				return pool.acquire(Duration.ofSeconds(1));
+			}
+		};
+
+		abstract <T> Mono<PooledRef<T>> acquire(GracefulShutdownInstrumentedPool<T> pool);
 	}
 
 	@Test

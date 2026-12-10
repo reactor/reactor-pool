@@ -24,6 +24,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
+import org.jspecify.annotations.Nullable;
+
 import reactor.core.Disposable;
 import reactor.core.Disposables;
 import reactor.core.publisher.Mono;
@@ -53,6 +55,11 @@ import reactor.util.Loggers;
 public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPool<T> {
 
 	private static final Logger LOGGER = Loggers.getLogger(GracefulShutdownInstrumentedPool.class);
+
+	//per acquire: whichever of its cancel/error and its delivery comes first moves it out of ACQUIRE_PENDING
+	static final int ACQUIRE_PENDING      = 0;
+	static final int ACQUIRE_DELIVERED    = 1;
+	static final int ACQUIRE_COUNTED_DOWN = 2;
 
 	final AtomicLong          acquireTracker;
 	final AtomicInteger       isGracefulShutdown;
@@ -100,52 +107,34 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 
 	@Override
 	public Mono<PooledRef<T>> acquire() {
-		if (isGracefulShutdown.get() > 0) {
-			return Mono.error(new PoolShutdownException("The pool is being gracefully shut down and won't accept new acquire calls"));
-		}
-		else {
-			return Mono.defer(() -> {
-				acquireTracker.incrementAndGet();
-				AtomicBoolean delivered = new AtomicBoolean();
-				return originalPool
-					.acquire()
-					.doOnNext(ref -> delivered.set(true))
-					//accommodate for the fact that the underlying pool might reject the acquire itself, or it could be cancelled.
-					//once a ref has been delivered, only its release (or invalidate) counts it back down.
-					.doFinally(st -> {
-						if ((st == SignalType.ON_ERROR || st == SignalType.CANCEL) && !delivered.get()) {
-							acquireTracker.decrementAndGet();
-						}
-					})
-					//wrap the PooledRef so that we detect releases
-					.map(GracefulRef::new);
-			});
-		}
+		return trackAcquire(null);
 	}
 
 	@Override
 	public Mono<PooledRef<T>> acquire(Duration timeout) {
+		return trackAcquire(timeout);
+	}
+
+	Mono<PooledRef<T>> trackAcquire(@Nullable Duration timeout) {
 		if (isGracefulShutdown.get() > 0) {
 			return Mono.error(new PoolShutdownException("The pool is being gracefully shut down and won't accept new acquire calls"));
 		}
-		else {
-			return Mono.defer(() -> {
-				acquireTracker.incrementAndGet();
-				AtomicBoolean delivered = new AtomicBoolean();
-				return originalPool
-					.acquire(timeout)
-					.doOnNext(ref -> delivered.set(true))
-					//accommodate for the fact that the underlying pool might reject the acquire itself, or it could be cancelled.
-					//once a ref has been delivered, only its release (or invalidate) counts it back down.
-					.doFinally(st -> {
-						if ((st == SignalType.ON_ERROR || st == SignalType.CANCEL) && !delivered.get()) {
-							acquireTracker.decrementAndGet();
-						}
-					})
-					//wrap the PooledRef so that we detect releases
-					.map(GracefulRef::new);
-			});
-		}
+		return Mono.defer(() -> {
+			acquireTracker.incrementAndGet();
+			AtomicInteger state = new AtomicInteger(ACQUIRE_PENDING);
+			return (timeout == null ? originalPool.acquire() : originalPool.acquire(timeout))
+				//accommodate for the fact that the underlying pool might reject the acquire itself, or it could be cancelled.
+				//a cancel can race with the delivery of a ref: whichever of the two claims the state first counts the acquire down.
+				.doFinally(st -> {
+					if ((st == SignalType.ON_ERROR || st == SignalType.CANCEL)
+							&& state.compareAndSet(ACQUIRE_PENDING, ACQUIRE_COUNTED_DOWN)) {
+						acquireTracker.decrementAndGet();
+					}
+				})
+				//wrap the PooledRef so that we detect releases. a ref delivered after the cancel has already been counted down,
+				//its release still goes to the original ref (see https://github.com/reactor/reactor-pool/issues/124)
+				.map(ref -> new GracefulRef(ref, !state.compareAndSet(ACQUIRE_PENDING, ACQUIRE_DELIVERED)));
+		});
 	}
 
 	/**
@@ -276,9 +265,12 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 	final class GracefulRef extends AtomicBoolean implements PooledRef<T> {
 
 		final PooledRef<T> originalRef;
+		//the acquire was already counted down when it was cancelled, before this ref was delivered
+		final boolean countedDown;
 
-		public GracefulRef(PooledRef<T> originalRef) {
+		GracefulRef(PooledRef<T> originalRef, boolean countedDown) {
 			this.originalRef = originalRef;
+			this.countedDown = countedDown;
 		}
 
 		@Override
@@ -298,6 +290,9 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 			}
 			return Mono.defer(() -> {
 				if (compareAndSet(false, true)) {
+					if (countedDown) {
+						return originalRef.invalidate();
+					}
 					long remaining = acquireTracker.decrementAndGet();
 					if (remaining == 0) {
 						return originalRef.invalidate()
@@ -317,6 +312,9 @@ public final class GracefulShutdownInstrumentedPool<T> implements InstrumentedPo
 			}
 			return Mono.defer(() -> {
 				if (compareAndSet(false, true)) {
+					if (countedDown) {
+						return originalRef.release();
+					}
 					long remaining = acquireTracker.decrementAndGet();
 					if (remaining == 0) {
 						return originalRef.release()

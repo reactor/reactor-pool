@@ -405,6 +405,8 @@ abstract class AbstractPool<POOLABLE> implements InstrumentedPool<POOLABLE>, Ins
 		final Duration pendingAcquireTimeout;
 
 		long pendingAcquireStart;
+		//cancelled by the subscriber or timed out, as opposed to the AtomicBoolean flag which is also set once delivered or failed
+		volatile boolean cancelled;
 		volatile Disposable timeoutTask;
 		@SuppressWarnings("rawtypes")
 		static final AtomicReferenceFieldUpdater<Borrower, Disposable> TIMEOUT_TASK =
@@ -427,6 +429,7 @@ abstract class AbstractPool<POOLABLE> implements InstrumentedPool<POOLABLE>, Ins
 		public void run() {
 			if (Borrower.this.compareAndSet(false, true)) {
 				// this is failure, a timeout was observed
+				cancelled = true;
 				stopPendingCountdown(false);
 				pool.cancelAcquire(Borrower.this);
 				actual.onError(new PoolAcquireTimeoutException(pendingAcquireTimeout));
@@ -470,6 +473,7 @@ abstract class AbstractPool<POOLABLE> implements InstrumentedPool<POOLABLE>, Ins
 
 		@Override
 		public void cancel() {
+			cancelled = true;
 			set(true);
 			pool.cancelAcquire(this);
 			stopPendingCountdown(true); // this is not failure, the subscription was canceled
@@ -478,7 +482,8 @@ abstract class AbstractPool<POOLABLE> implements InstrumentedPool<POOLABLE>, Ins
 		@Override
 		@SuppressWarnings("rawtypes")
 		public @Nullable Object scanUnsafe(Attr key) {
-			if (key == Attr.CANCELLED) return get();
+			if (key == Attr.CANCELLED) return cancelled;
+			if (key == Attr.TERMINATED) return get() && !cancelled;
 			if (key == Attr.REQUESTED_FROM_DOWNSTREAM) return 1;
 			if (key == Attr.ACTUAL) return actual;
 
@@ -489,8 +494,6 @@ abstract class AbstractPool<POOLABLE> implements InstrumentedPool<POOLABLE>, Ins
 			stopPendingCountdown(true);
 			// Claim the borrower atomically, like run() does: the pending acquire timer may
 			// already be running on another thread, and stopPendingCountdown can't stop it.
-			// Checking get() alone let both deliver and run() signal the same subscriber
-			// (onNext and onError, in either order).
 			if (!compareAndSet(false, true)) {
 				//CANCELLED or timed out
 				poolSlot.release().subscribe(aVoid -> {}, e -> Operators.onErrorDropped(e, Context.empty())); //actual mustn't receive onError
@@ -511,7 +514,10 @@ abstract class AbstractPool<POOLABLE> implements InstrumentedPool<POOLABLE>, Ins
 
 		@Override
 		public String toString() {
-			return get() ? "Borrower(cancelled)" : "Borrower";
+			if (cancelled) {
+				return "Borrower(cancelled)";
+			}
+			return get() ? "Borrower(terminated)" : "Borrower";
 		}
 	}
 
